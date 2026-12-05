@@ -719,12 +719,12 @@ class HalfHelmBase
           vw_c = param_.rotor_omega_rads;
         }
 
-        // 云台系 (vx, vy) 投影到底盘系
+        // 云台系 (vx, vy) 投影到底盘系 (R(+rel_yaw))
         const float rel_yaw = WrapPi(yaw_pos - param_.yaw_forward_zero);
         const float c_y = std::cosf(rel_yaw);
         const float s_y = std::sinf(rel_yaw);
-        const float vx_c = sync_data.vx_mps * c_y + sync_data.vy_mps * s_y;
-        const float vy_c = -sync_data.vx_mps * s_y + sync_data.vy_mps * c_y;
+        const float vx_c = sync_data.vx_mps * c_y - sync_data.vy_mps * s_y;
+        const float vy_c = sync_data.vx_mps * s_y + sync_data.vy_mps * c_y;
 
         // 2 舵轮解算（带 90 度反转滞回）
         const float helm_mount[2] = {param_.helm_mount_0, param_.helm_mount_1};
@@ -789,14 +789,14 @@ class HalfHelmBase
                           vy_c * std::cosf(omni_mount[i]);
         }
 
-        // 转子目标角速度 (rad/s): 0..1 舵轮驱动，2..3 全向轮驱动
+        // 转子目标角速度 (rad/s): [0]=舵0(0x201), [1]=全向0(0x202), [2]=舵1(0x203), [3]=全向1(0x204)
         float target_drive_omega[4]{};
         target_drive_omega[0] =
             speed_helm[0] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
         target_drive_omega[1] =
-            speed_helm[1] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
-        target_drive_omega[2] =
             speed_omni[0] / param_.omni_wheel_radius * param_.omni_reduction_ratio;
+        target_drive_omega[2] =
+            speed_helm[1] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
         target_drive_omega[3] =
             speed_omni[1] / param_.omni_wheel_radius * param_.omni_reduction_ratio;
 
