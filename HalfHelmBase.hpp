@@ -8,6 +8,7 @@ depends:
 - QDU-Robomaster/PowerControl@same-or-dev
 - QDU-Robomaster/Referee@same-or-dev
 - SCNU-Vanguard/HalfHelmHead@same-or-dev
+- SCNU-Vanguard/NeckGimbal@same-or-dev
 === END MANIFEST === */
 // clang-format on
 
@@ -15,10 +16,12 @@ depends:
 #include <cmath>
 #include <cstdint>
 
+#include "GimbalMbc.hpp"
 #include "HelmProtocol.hpp"
 #include "Motor.hpp"
 #include "PowerControl.hpp"
 #include "Referee.hpp"
+#include "cycle_value.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
 #include "message.hpp"
@@ -99,9 +102,12 @@ struct HalfHelmBaseParam
   const char* base_status_topic = "helm_base_status";
   const char* chassis_ref_topic = "chassis_ref";
   const char* launcher_ref_topic = "launcher_ref";
+  const char* robot_game_ref_topic = "robot_game_ref";
 
   uint32_t task_stack_depth = 2048U;
   LibXR::Thread::Priority thread_priority = LibXR::Thread::Priority::HIGH;
+
+  GimbalMbc::Param mbc{};
 };
 
 /**
@@ -144,6 +150,8 @@ class HalfHelmBase
                          LibXR::PID<float>(param.pid_steer_omega)},
         pid_trig_speed_(param.pid_trig_speed),
         pid_trig_angle_(param.pid_trig_angle),
+        mbc_(param.mbc),
+        mbc_yaw_valid_(param.mbc.enable_yaw && GimbalMbc::Valid(param.mbc)),
         topic_ctrl_sync_(
             LibXR::Topic::CreateTopic<HelmInfantry::HelmCtrlSync>(param.ctrl_sync_topic)),
         topic_base_status_(
@@ -183,7 +191,7 @@ class HalfHelmBase
            std::isfinite(s.vx_mps) && std::isfinite(s.vy_mps) &&
            std::isfinite(s.vw_rads) && std::isfinite(s.target_yaw_rad) &&
            std::isfinite(s.ins_yaw_rad) && std::isfinite(s.ins_yaw_gyro_rads) &&
-           std::isfinite(s.feed_rate_hz);
+           std::isfinite(s.feed_rate_hz) && std::isfinite(s.ins_pit_rad);
   }
 
   static void DriveYawDM(Motor& motor, const Motor::Feedback& fb, float torque,
@@ -234,28 +242,9 @@ class HalfHelmBase
     }
   }
 
-  void UpdateSteerContinuous(const Motor::Feedback fb_steer[2])
-  {
-    for (size_t i = 0; i < 2U; ++i)
-    {
-      const float abs_a = static_cast<float>(fb_steer[i].abs_angle);
-      if (!steer_unwrap_init_[i])
-      {
-        last_steer_abs_[i] = abs_a;
-        steer_total_rad_[i] = abs_a;
-        steer_unwrap_init_[i] = true;
-      }
-      else
-      {
-        steer_total_rad_[i] += WrapPi(abs_a - last_steer_abs_[i]);
-        last_steer_abs_[i] = abs_a;
-      }
-    }
-  }
-
   void UpdateFeederSlow(bool sync_fresh, const HelmInfantry::HelmCtrlSync& sync,
                         bool ref_fresh, const Referee::LauncherPack& ref_launch,
-                        uint32_t dt_ms)
+                        bool yaw_healthy, uint32_t dt_ms)
   {
     const float dt = static_cast<float>(dt_ms) * 0.001f;
     const bool feeder_ok = (motor_feeder_.Update() == LibXR::ErrorCode::OK);
@@ -272,6 +261,7 @@ class HalfHelmBase
       fire_rate_ramp_ = 0.0f;
       pid_trig_speed_.Reset();
       pid_trig_angle_.Reset();
+      feeder_braking_ = false;
       motor_feeder_.Relax();
       return;
     }
@@ -289,97 +279,13 @@ class HalfHelmBase
       last_trig_abs_ = trig_abs;
     }
 
-    // 虚拟热量冷却与裁判校准
+    // 虚拟热量冷却与连续发弹计热（先计入滑行与反转外的新行程，再对齐裁判上限）
     const float cooling =
         (ref_fresh && ref_launch.rs.shooter_cooling_value > 0U)
             ? static_cast<float>(ref_launch.rs.shooter_cooling_value)
             : 10.0f;
     virtual_heat_ = std::max(0.0f, virtual_heat_ - cooling * dt);
 
-    if (ref_fresh && (ref_launch.rs.shooter_heat_limit > 0U))
-    {
-      const float ref_heat = static_cast<float>(ref_launch.ph.launcher_id1_17_heat);
-      if (ref_heat > virtual_heat_)
-      {
-        virtual_heat_ = ref_heat;
-      }
-      else if ((virtual_heat_ - ref_heat) > param_.heat_per_shot)
-      {
-        virtual_heat_ = 0.5f * (virtual_heat_ + ref_heat);
-      }
-      heat_limit_ = static_cast<float>(ref_launch.rs.shooter_heat_limit);
-    }
-
-    const float reserve = (heat_limit_ - param_.heat_margin) - virtual_heat_;
-    heat_reserve_ = reserve;
-    const bool heat_allow = (reserve >= param_.heat_per_shot);
-    overheated_ = !heat_allow;
-
-    const auto shoot_cmd = static_cast<HelmInfantry::ShootCmd>(sync.shoot_cmd);
-    const bool cmd_is_fire = (shoot_cmd == HelmInfantry::ShootCmd::FIRE);
-
-    if (waiting_release_)
-    {
-      if (sync_fresh && !cmd_is_fire)
-      {
-        waiting_release_ = false;
-        jam_retries_ = 0U;
-        if (jam_state_ == JamState::FAULT_LATCHED)
-        {
-          jam_state_ = JamState::NORMAL;
-        }
-      }
-    }
-
-    // 断链 / 重授权不匹配 / 摩擦轮与机构门控未过 -> 默认拒绝
-    const bool gate_open =
-        sync_fresh && (sync.auth_ack == auth_epoch_) && !waiting_release_ &&
-        cmd_is_fire &&
-        ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_ENABLED) != 0U) &&
-        ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_FRIC_READY) != 0U) &&
-        ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_NECK_FIRE_SAFE) != 0U) &&
-        (ref_fresh || param_.allow_ref_offline_bench_test) && heat_allow &&
-        (jam_state_ != JamState::FAULT_LATCHED);
-
-    if (!gate_open)
-    {
-      if (!cmd_is_fire)
-      {
-        jam_retries_ = 0U;
-        if (jam_state_ == JamState::FAULT_LATCHED)
-        {
-          jam_state_ = JamState::NORMAL;
-        }
-      }
-      if (jam_state_ != JamState::FAULT_LATCHED)
-      {
-        jam_state_ = JamState::NORMAL;
-      }
-      jam_timer_ms_ = 0U;
-      fire_rate_ramp_ = 0.0f;
-
-      const float rotor_rpm =
-          std::fabs(fb_trig.omega) * 60.0f / static_cast<float>(LibXR::TWO_PI);
-      if (rotor_rpm > param_.stop_release_rotor_rpm)
-      {
-        const float brake =
-            std::clamp(pid_trig_speed_.Calculate(0.0f, fb_trig.omega, dt),
-                       -param_.stop_brake_curr_norm, param_.stop_brake_curr_norm);
-        Motor::MotorCmd cmd{};
-        cmd.mode = Motor::ControlMode::MODE_CURRENT;
-        cmd.velocity = brake;
-        motor_feeder_.Control(cmd);
-      }
-      else
-      {
-        pid_trig_speed_.Reset();
-        pid_trig_angle_.Reset();
-        motor_feeder_.Relax();
-      }
-      return;
-    }
-
-    // 发弹计数
     const float step_rad =
         (static_cast<float>(LibXR::TWO_PI) / static_cast<float>(param_.bullets_per_rev)) *
         param_.trig_reduction_ratio;
@@ -405,6 +311,99 @@ class HalfHelmBase
         }
       }
       furthest_rad_ = trig_total_rad_;
+    }
+
+    if (ref_fresh && (ref_launch.rs.shooter_heat_limit > 0U))
+    {
+      const float ref_heat = static_cast<float>(ref_launch.ph.launcher_id1_17_heat);
+      if (ref_heat > virtual_heat_)
+      {
+        virtual_heat_ = ref_heat;
+      }
+      heat_limit_ = static_cast<float>(ref_launch.rs.shooter_heat_limit);
+    }
+
+    const float reserve = (heat_limit_ - param_.heat_margin) - virtual_heat_;
+    heat_reserve_ = reserve;
+    const bool heat_allow = (reserve >= param_.heat_per_shot);
+    overheated_ = !heat_allow;
+
+    const auto shoot_cmd = static_cast<HelmInfantry::ShootCmd>(sync.shoot_cmd);
+    const bool cmd_is_fire = (shoot_cmd == HelmInfantry::ShootCmd::FIRE);
+    const bool raw_fire_req =
+        ((sync.flags2 & HelmInfantry::HelmCtrlSync::FLAG2_RAW_FIRE_REQ) != 0U);
+
+    if (waiting_release_)
+    {
+      if (sync_fresh && !raw_fire_req)
+      {
+        waiting_release_ = false;
+        jam_retries_ = 0U;
+        if (jam_state_ == JamState::FAULT_LATCHED)
+        {
+          jam_state_ = JamState::NORMAL;
+        }
+      }
+    }
+
+    // 断链 / 重授权不匹配 / 摩擦轮、Yaw 与机构门控未过 -> 默认拒绝
+    const bool gate_open =
+        sync_fresh && (sync.auth_ack == auth_epoch_) && !waiting_release_ &&
+        cmd_is_fire && yaw_healthy &&
+        ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_ENABLED) != 0U) &&
+        ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_FRIC_READY) != 0U) &&
+        ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_NECK_FIRE_SAFE) != 0U) &&
+        (ref_fresh || param_.allow_ref_offline_bench_test) && heat_allow &&
+        (jam_state_ != JamState::FAULT_LATCHED);
+
+    if (!gate_open)
+    {
+      if (!raw_fire_req)
+      {
+        jam_retries_ = 0U;
+        if (jam_state_ == JamState::FAULT_LATCHED)
+        {
+          jam_state_ = JamState::NORMAL;
+        }
+      }
+      if (jam_state_ != JamState::FAULT_LATCHED)
+      {
+        jam_state_ = JamState::NORMAL;
+      }
+      jam_timer_ms_ = 0U;
+      fire_rate_ramp_ = 0.0f;
+
+      const float rotor_rpm =
+          std::fabs(fb_trig.omega) * 60.0f / static_cast<float>(LibXR::TWO_PI);
+      if (rotor_rpm > param_.stop_release_rotor_rpm)
+      {
+        if (!feeder_braking_)
+        {
+          pid_trig_speed_.Reset();
+          feeder_braking_ = true;
+        }
+        const float brake =
+            std::clamp(pid_trig_speed_.Calculate(0.0f, fb_trig.omega, dt),
+                       -param_.stop_brake_curr_norm, param_.stop_brake_curr_norm);
+        Motor::MotorCmd cmd{};
+        cmd.mode = Motor::ControlMode::MODE_CURRENT;
+        cmd.velocity = brake;
+        motor_feeder_.Control(cmd);
+      }
+      else
+      {
+        pid_trig_speed_.Reset();
+        pid_trig_angle_.Reset();
+        feeder_braking_ = false;
+        motor_feeder_.Relax();
+      }
+      return;
+    }
+    if (feeder_braking_)
+    {
+      pid_trig_speed_.Reset();
+      pid_trig_angle_.Reset();
+      feeder_braking_ = false;
     }
 
     // 卡弹判定与有限次反转
@@ -506,10 +505,13 @@ class HalfHelmBase
         param_.chassis_ref_topic);
     LibXR::Topic::ASyncSubscriber<Referee::LauncherPack> ref_launch_sub(
         param_.launcher_ref_topic);
+    LibXR::Topic::ASyncSubscriber<Referee::RobotGameRefereePack> ref_game_sub(
+        param_.robot_game_ref_topic);
 
     sync_sub.StartWaiting();
     ref_chassis_sub.StartWaiting();
     ref_launch_sub.StartWaiting();
+    ref_game_sub.StartWaiting();
 
     const uint8_t base_boot_id = DeriveBootId();
     auth_epoch_ = base_boot_id;
@@ -519,20 +521,26 @@ class HalfHelmBase
     LibXR::MicrosecondTimestamp last_sync_us = 0U;
     LibXR::MicrosecondTimestamp last_ref_chassis_us = 0U;
     LibXR::MicrosecondTimestamp last_ref_launch_us = 0U;
+    LibXR::MicrosecondTimestamp last_ref_game_us = 0U;
 
     bool has_sync = false;
     bool has_ref_chassis = false;
     bool has_ref_launch = false;
+    bool has_ref_game = false;
     uint16_t last_sample_seq = 0U;
     uint8_t last_head_boot_id = 0U;
     bool link_was_fresh = false;
     bool yaw_was_active = false;
+    bool yaw_was_lock_rel = false;
     uint16_t status_seq = 0U;
     uint32_t slow_div = 0U;
+    uint32_t chassis_div = 0U;
+    float chassis_dt_acc = 0.0f;
 
     HelmInfantry::HelmCtrlSync sync_data{};
     Referee::ChassisPack ref_chassis{};
     Referee::LauncherPack ref_launch{};
+    Referee::RobotGameRefereePack ref_game{};
 
     while (true)
     {
@@ -578,6 +586,13 @@ class HalfHelmBase
         last_ref_launch_us = now_us;
         ref_launch_sub.StartWaiting();
       }
+      if (ref_game_sub.Available())
+      {
+        ref_game = ref_game_sub.GetData();
+        has_ref_game = true;
+        last_ref_game_us = now_us;
+        ref_game_sub.StartWaiting();
+      }
 
       float dt = (now_us - last_step_us).ToSecondf();
       last_step_us = now_us;
@@ -585,6 +600,7 @@ class HalfHelmBase
       {
         dt = 0.001f;
       }
+      chassis_dt_acc += dt;
 
       const bool sync_fresh =
           has_sync &&
@@ -595,6 +611,9 @@ class HalfHelmBase
       const bool ref_launch_fresh =
           has_ref_launch &&
           ((now_us - last_ref_launch_us).ToMillisecond() <= param_.ref_timeout_ms);
+      const bool ref_game_fresh =
+          has_ref_game &&
+          ((now_us - last_ref_game_us).ToMillisecond() <= param_.ref_timeout_ms);
 
       if (!sync_fresh)
       {
@@ -632,10 +651,10 @@ class HalfHelmBase
         }
         fb_steer[i] = steers_[i]->GetFeedback();
       }
-      UpdateSteerContinuous(fb_steer);
 
       const bool yaw_ok = (motor_yaw_.Update() == LibXR::ErrorCode::OK);
       const auto& fb_yaw = motor_yaw_.GetFeedback();
+      const bool yaw_healthy = yaw_ok && (fb_yaw.state == 1U) && (fb_yaw.temp <= 90.0f);
       const float yaw_pos = std::isfinite(fb_yaw.position) ? fb_yaw.position : 0.0f;
 
       const bool head_enabled =
@@ -645,279 +664,342 @@ class HalfHelmBase
           sync_fresh &&
           ((sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_IMU_VALID) != 0U);
 
-      // 1) DM6006 Yaw 1 kHz IMU 串级控制
-      const bool yaw_active = head_enabled && imu_valid && yaw_ok;
+      // 1) DM6006 Yaw 1 kHz IMU 串级控制（缩头锁槽时切至电机相对角保持）
+      const bool yaw_lock_rel =
+          ((sync_data.flags2 & HelmInfantry::HelmCtrlSync::FLAG2_YAW_LOCK_REL) != 0U);
+      const bool yaw_active = head_enabled && yaw_ok && (yaw_lock_rel || imu_valid);
       if (!yaw_active)
       {
         motor_yaw_.Relax();
         pid_yaw_angle_.Reset();
         pid_yaw_omega_.Reset();
+        mbc_.Reset(sync_fresh ? sync_data.ins_pit_rad : 0.0f, 0.0f,
+                   sync_fresh ? sync_data.ins_yaw_gyro_rads : 0.0f);
         yaw_was_active = false;
+        yaw_was_lock_rel = false;
       }
       else
       {
-        if (!yaw_was_active)
+        if (!yaw_was_active || (yaw_lock_rel != yaw_was_lock_rel))
         {
           pid_yaw_angle_.Reset();
           pid_yaw_omega_.Reset();
+          mbc_.Reset(sync_data.ins_pit_rad, 0.0f, sync_data.ins_yaw_gyro_rads);
           yaw_was_active = true;
+          yaw_was_lock_rel = yaw_lock_rel;
         }
-        const float omega_sp =
-            pid_yaw_angle_.Calculate(sync_data.target_yaw_rad, sync_data.ins_yaw_rad, dt);
-        const float torque = std::clamp(
-            pid_yaw_omega_.Calculate(omega_sp, sync_data.ins_yaw_gyro_rads, dt),
-            -param_.yaw_torque_max, param_.yaw_torque_max);
-        DriveYawDM(motor_yaw_, fb_yaw, torque, param_.yaw_mit_kp, param_.yaw_mit_kd,
-                   pid_yaw_angle_, pid_yaw_omega_);
+        if (yaw_lock_rel)
+        {
+          const float omega_sp =
+              pid_yaw_angle_.Calculate(param_.yaw_shrink_zero, yaw_pos, dt);
+          const float torque = std::clamp(
+              pid_yaw_omega_.Calculate(omega_sp, fb_yaw.omega, dt),
+              -param_.yaw_torque_max, param_.yaw_torque_max);
+          if (mbc_yaw_valid_)
+          {
+            mbc_.Applied(0.0f, torque);
+          }
+          DriveYawDM(motor_yaw_, fb_yaw, torque, param_.yaw_mit_kp, param_.yaw_mit_kd,
+                     pid_yaw_angle_, pid_yaw_omega_);
+        }
+        else if (mbc_yaw_valid_)
+        {
+          GimbalMbc::Reference ref{};
+          ref.yaw_dot = static_cast<float>(sync_data.target_yaw_dot_mrad_s) * 0.001f;
+          ref.yaw_ddot = static_cast<float>(sync_data.target_yaw_ddot_crad_s2) * 0.01f;
+          float out_pit_unused = 0.0f;
+          float out_yaw = 0.0f;
+          const float yaw_err = WrapPi(sync_data.target_yaw_rad - sync_data.ins_yaw_rad);
+          mbc_.Step(dt, 0.0f, yaw_err, sync_data.ins_pit_rad, 0.0f,
+                    sync_data.ins_yaw_gyro_rads, 0.0f, fb_yaw.omega, ref, 0.0f,
+                    out_pit_unused, out_yaw);
+          const float torque =
+              std::clamp(out_yaw, -param_.yaw_torque_max, param_.yaw_torque_max);
+          DriveYawDM(motor_yaw_, fb_yaw, torque, param_.yaw_mit_kp, param_.yaw_mit_kd,
+                     pid_yaw_angle_, pid_yaw_omega_);
+        }
+        else
+        {
+          const float omega_sp =
+              pid_yaw_angle_.Calculate(sync_data.target_yaw_rad, sync_data.ins_yaw_rad, dt);
+          const float torque = std::clamp(
+              pid_yaw_omega_.Calculate(omega_sp, sync_data.ins_yaw_gyro_rads, dt),
+              -param_.yaw_torque_max, param_.yaw_torque_max);
+          DriveYawDM(motor_yaw_, fb_yaw, torque, param_.yaw_mit_kp, param_.yaw_mit_kd,
+                     pid_yaw_angle_, pid_yaw_omega_);
+        }
       }
 
-      // 2) 半舵底盘 1 kHz 运动学 + PowerControl 唯一出口
-      const auto ch_mode = static_cast<HelmInfantry::ChassisMode>(sync_data.chassis_mode);
-      const bool chassis_active =
-          head_enabled && (ch_mode != HelmInfantry::ChassisMode::RELAX) &&
-          drive_all_ok && steer_all_ok && yaw_ok;
-
-      if (!chassis_active)
+      // 2) 半舵底盘 500 Hz 运动学 + PowerControl 唯一出口
+      if ((chassis_div++ & 1U) == 0U)
       {
-        ResetChassisPids();
-        for (size_t i = 0; i < 4U; ++i)
+        float ch_dt = chassis_dt_acc;
+        chassis_dt_acc = 0.0f;
+        if (!std::isfinite(ch_dt) || (ch_dt <= 0.0f) || (ch_dt > 0.05f))
         {
-          drives_[i]->Relax();
-        }
-        for (size_t i = 0; i < 2U; ++i)
-        {
-          steers_[i]->Relax();
-        }
-      }
-      else
-      {
-        // 先算底盘模式角速度（修掉旧工程慢一拍 bug），再投影速度与求逆解
-        float vw_c = 0.0f;
-        if (ch_mode == HelmInfantry::ChassisMode::FOLLOW)
-        {
-          const float follow_zero =
-              (static_cast<HelmInfantry::NeckCmd>(sync_data.neck_cmd) ==
-               HelmInfantry::NeckCmd::LAY)
-                  ? param_.yaw_shrink_zero
-                  : param_.yaw_follow_zero;
-          const float follow_err = WrapPi(yaw_pos - follow_zero);
-          if (std::fabs(follow_err) > param_.follow_deadband)
-          {
-            vw_c = param_.follow_sign * pid_follow_.Calculate(0.0f, follow_err, dt);
-          }
-          else
-          {
-            pid_follow_.Reset();
-          }
-        }
-        else if (ch_mode == HelmInfantry::ChassisMode::INDEPENDENT)
-        {
-          vw_c = sync_data.vw_rads;
-        }
-        else if (ch_mode == HelmInfantry::ChassisMode::ROTOR)
-        {
-          vw_c = param_.rotor_omega_rads;
+          ch_dt = 0.002f;
         }
 
-        // 云台系 (vx, vy) 投影到底盘系 (R(+rel_yaw))
-        const float rel_yaw = WrapPi(yaw_pos - param_.yaw_forward_zero);
-        const float c_y = std::cosf(rel_yaw);
-        const float s_y = std::sinf(rel_yaw);
-        const float vx_c = sync_data.vx_mps * c_y - sync_data.vy_mps * s_y;
-        const float vy_c = sync_data.vx_mps * s_y + sync_data.vy_mps * c_y;
+        const auto ch_mode = static_cast<HelmInfantry::ChassisMode>(sync_data.chassis_mode);
+        const bool chassis_active =
+            head_enabled && (ch_mode != HelmInfantry::ChassisMode::RELAX) &&
+            drive_all_ok && steer_all_ok && yaw_ok;
 
-        // 2 舵轮解算（带 90 度反转滞回）
-        const float helm_mount[2] = {param_.helm_mount_0, param_.helm_mount_1};
-        const float helm_zero[2] = {param_.helm_zero_0, param_.helm_zero_1};
-        float speed_helm[2]{};
-        float target_steer_total[2]{};
-        const bool is_moving =
-            (std::hypotf(vx_c, vy_c) > param_.low_speed_deadband) ||
-            (std::fabs(vw_c) > param_.low_omega_deadband);
-
-        for (size_t i = 0; i < 2U; ++i)
+        if (!chassis_active)
         {
-          const float vxi = vx_c - vw_c * param_.chassis_radius * std::sinf(helm_mount[i]);
-          const float vyi = vy_c + vw_c * param_.chassis_radius * std::cosf(helm_mount[i]);
-          const float mag = std::hypotf(vxi, vyi);
-          const float cur_rel =
-              WrapPi(static_cast<float>(fb_steer[i].abs_angle) - helm_zero[i]);
-
-          if (!steer_hold_init_[i])
-          {
-            steer_target_hold_[i] = steer_total_rad_[i];
-            steer_hold_init_[i] = true;
-          }
-
-          if (!is_moving)
-          {
-            speed_helm[i] = 0.0f;
-            target_steer_total[i] = steer_target_hold_[i];
-          }
-          else
-          {
-            const float desired_rel = -std::atan2f(vyi, vxi);
-            const float raw_diff = WrapPi(desired_rel - cur_rel);
-            if (!steer_flipped_[i] &&
-                (std::fabs(raw_diff) > (static_cast<float>(M_PI_2) + param_.steer_flip_hyst_rad)))
-            {
-              steer_flipped_[i] = true;
-            }
-            else if (steer_flipped_[i] &&
-                     (std::fabs(raw_diff) < (static_cast<float>(M_PI_2) - param_.steer_flip_hyst_rad)))
-            {
-              steer_flipped_[i] = false;
-            }
-
-            const float final_rel =
-                steer_flipped_[i] ? WrapPi(desired_rel + static_cast<float>(M_PI))
-                                  : desired_rel;
-            const float err = WrapPi(final_rel - cur_rel);
-            target_steer_total[i] = steer_total_rad_[i] + err;
-            steer_target_hold_[i] = target_steer_total[i];
-            speed_helm[i] = steer_flipped_[i] ? -mag : mag;
-          }
-        }
-
-        // 2 全向轮解算
-        const float omni_mount[2] = {param_.omni_mount_0, param_.omni_mount_1};
-        float speed_omni[2]{};
-        for (size_t i = 0; i < 2U; ++i)
-        {
-          speed_omni[i] = vw_c * param_.chassis_radius -
-                          vx_c * std::sinf(omni_mount[i]) +
-                          vy_c * std::cosf(omni_mount[i]);
-        }
-
-        // 转子目标角速度 (rad/s): [0]=舵0(0x201), [1]=全向0(0x202), [2]=舵1(0x203), [3]=全向1(0x204)
-        float target_drive_omega[4]{};
-        target_drive_omega[0] =
-            speed_helm[0] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
-        target_drive_omega[1] =
-            speed_omni[0] / param_.omni_wheel_radius * param_.omni_reduction_ratio;
-        target_drive_omega[2] =
-            speed_helm[1] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
-        target_drive_omega[3] =
-            speed_omni[1] / param_.omni_wheel_radius * param_.omni_reduction_ratio;
-
-        float drive_curr_norm[4]{};
-        float drive_lsb[4]{};
-        float drive_rpm[4]{};
-        float drive_err_rpm[4]{};
-        for (size_t i = 0; i < 4U; ++i)
-        {
-          drive_curr_norm[i] = std::clamp(
-              pid_drive_[i].Calculate(target_drive_omega[i], fb_drive[i].omega, dt),
-              -1.0f, 1.0f);
-          drive_lsb[i] = drive_curr_norm[i] * RM_MAX_LSB;
-          drive_rpm[i] = fb_drive[i].velocity;
-          drive_err_rpm[i] =
-              target_drive_omega[i] * 60.0f / static_cast<float>(LibXR::TWO_PI) -
-              fb_drive[i].velocity;
-        }
-
-        float steer_curr_norm[2]{};
-        float steer_lsb[2]{};
-        float steer_rpm[2]{};
-        float steer_err_rpm[2]{};
-        for (size_t i = 0; i < 2U; ++i)
-        {
-          const float steer_omega_sp =
-              pid_steer_angle_[i].Calculate(target_steer_total[i], steer_total_rad_[i], dt);
-          steer_curr_norm[i] = std::clamp(
-              pid_steer_omega_[i].Calculate(steer_omega_sp, fb_steer[i].omega, dt),
-              -1.0f, 1.0f);
-          steer_lsb[i] = steer_curr_norm[i] * RM_MAX_LSB;
-          steer_rpm[i] = fb_steer[i].velocity;
-          steer_err_rpm[i] =
-              steer_omega_sp * 60.0f / static_cast<float>(LibXR::TWO_PI) -
-              fb_steer[i].velocity;
-        }
-
-        // 先送入反馈做 RLS 参数更新，再送入本周期期望做统一功率限幅出口
-        float fb_drive_lsb[4]{};
-        for (size_t i = 0; i < 4U; ++i)
-        {
-          fb_drive_lsb[i] = fb_drive[i].torque * 52437.5f;
-        }
-        float fb_steer_lsb[2]{};
-        for (size_t i = 0; i < 2U; ++i)
-        {
-          fb_steer_lsb[i] = fb_steer[i].torque * 7370.0f;
-        }
-        power_control_.SetMotorData3508(fb_drive_lsb, drive_rpm);
-        power_control_.SetMotorData6020(fb_steer_lsb, steer_rpm);
-        power_control_.CalculatePowerControlParam();
-
-        power_control_.SetMotorData3508(drive_lsb, drive_rpm, drive_err_rpm);
-        power_control_.SetMotorData6020(steer_lsb, steer_rpm, steer_err_rpm);
-
-        float max_power = param_.offline_power_limit_w;
-        if (ref_chassis_fresh && (ref_chassis.rs.chassis_power_limit > 0U))
-        {
-          const float base_limit = static_cast<float>(ref_chassis.rs.chassis_power_limit);
-          const float buf_adjust =
-              (static_cast<float>(ref_chassis.power_buffer) -
-               param_.power_buffer_target_j) *
-              param_.power_buffer_gain;
-          max_power = std::max(10.0f, base_limit + std::max(-base_limit * 0.5f, buf_adjust));
-        }
-        if (power_control_.IsOnline() &&
-            (power_control_.GetCapEnergy() > param_.cap_boost_min_ratio))
-        {
-          max_power += param_.cap_boost_power_w;
-        }
-
-        power_control_.OutputLimit(max_power);
-        const auto pwr_out = power_control_.GetPowerControlData();
-        if (pwr_out.is_power_limited)
-        {
+          ResetChassisPids();
           for (size_t i = 0; i < 4U; ++i)
           {
-            const float limited_norm = pwr_out.new_output_current_3508[i] / RM_MAX_LSB;
-            if (std::isfinite(limited_norm))
-            {
-              drive_curr_norm[i] = std::clamp(limited_norm, -1.0f, 1.0f);
-            }
-            else
-            {
-              drive_curr_norm[i] = 0.0f;
-            }
+            drives_[i]->Relax();
           }
           for (size_t i = 0; i < 2U; ++i)
           {
-            const float limited_norm = pwr_out.new_output_current_6020[i] / RM_MAX_LSB;
-            if (std::isfinite(limited_norm))
+            steers_[i]->Relax();
+          }
+        }
+        else
+        {
+          // 先算底盘模式角速度（修掉旧工程慢一拍 bug），再投影速度与求逆解
+          float vw_c = 0.0f;
+          if (ch_mode == HelmInfantry::ChassisMode::FOLLOW)
+          {
+            if ((sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_FOLLOW_ALLOW) != 0U)
             {
-              steer_curr_norm[i] = std::clamp(limited_norm, -1.0f, 1.0f);
+              const float follow_zero =
+                  (static_cast<HelmInfantry::NeckCmd>(sync_data.neck_cmd) ==
+                   HelmInfantry::NeckCmd::LAY)
+                      ? param_.yaw_shrink_zero
+                      : param_.yaw_follow_zero;
+              const float follow_err = WrapPi(yaw_pos - follow_zero);
+              if (std::fabs(follow_err) > param_.follow_deadband)
+              {
+                vw_c = param_.follow_sign * pid_follow_.Calculate(0.0f, follow_err, ch_dt);
+              }
+              else
+              {
+                pid_follow_.Reset();
+              }
+            }
+            else if (yaw_lock_rel)
+            {
+              pid_follow_.Reset();
+              vw_c = sync_data.vw_rads;
             }
             else
             {
-              steer_curr_norm[i] = 0.0f;
+              pid_follow_.Reset();
+              vw_c = 0.0f;
             }
           }
-        }
+          else if (ch_mode == HelmInfantry::ChassisMode::INDEPENDENT)
+          {
+            vw_c = sync_data.vw_rads;
+          }
+          else if (ch_mode == HelmInfantry::ChassisMode::ROTOR)
+          {
+            if (yaw_lock_rel)
+            {
+              pid_follow_.Reset();
+              vw_c = sync_data.vw_rads;
+            }
+            else if (static_cast<HelmInfantry::NeckCmd>(sync_data.neck_cmd) ==
+                     HelmInfantry::NeckCmd::LAY)
+            {
+              if ((sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_FOLLOW_ALLOW) != 0U)
+              {
+                const float follow_err = WrapPi(yaw_pos - param_.yaw_shrink_zero);
+                if (std::fabs(follow_err) > param_.follow_deadband)
+                {
+                  vw_c = param_.follow_sign * pid_follow_.Calculate(0.0f, follow_err, ch_dt);
+                }
+                else
+                {
+                  pid_follow_.Reset();
+                }
+              }
+              else
+              {
+                pid_follow_.Reset();
+              }
+            }
+            else
+            {
+              pid_follow_.Reset();
+              vw_c = param_.rotor_omega_rads;
+            }
+          }
 
-        for (size_t i = 0; i < 4U; ++i)
-        {
-          Motor::MotorCmd cmd{};
-          cmd.mode = Motor::ControlMode::MODE_CURRENT;
-          cmd.velocity = drive_curr_norm[i];
-          drives_[i]->Control(cmd);
-        }
-        for (size_t i = 0; i < 2U; ++i)
-        {
-          Motor::MotorCmd cmd{};
-          cmd.mode = Motor::ControlMode::MODE_CURRENT;
-          cmd.velocity = steer_curr_norm[i];
-          steers_[i]->Control(cmd);
+          // 云台系 (vx, vy) 投影到底盘系 (R(+rel_yaw))
+          const float rel_yaw = WrapPi(yaw_pos - param_.yaw_forward_zero);
+          const float c_y = std::cosf(rel_yaw);
+          const float s_y = std::sinf(rel_yaw);
+          const float vx_c = sync_data.vx_mps * c_y - sync_data.vy_mps * s_y;
+          const float vy_c = sync_data.vx_mps * s_y + sync_data.vy_mps * c_y;
+
+          // 2 舵轮解算（带 90 度反转滞回）
+          const float helm_mount[2] = {param_.helm_mount_0, param_.helm_mount_1};
+          const float helm_zero[2] = {param_.helm_zero_0, param_.helm_zero_1};
+          float speed_helm[2]{};
+          LibXR::CycleValue<float> target_steer_abs[2]{};
+          const bool is_moving =
+              (std::hypotf(vx_c, vy_c) > param_.low_speed_deadband) ||
+              (std::fabs(vw_c) > param_.low_omega_deadband);
+
+          for (size_t i = 0; i < 2U; ++i)
+          {
+            const float vxi = vx_c - vw_c * param_.chassis_radius * std::sinf(helm_mount[i]);
+            const float vyi = vy_c + vw_c * param_.chassis_radius * std::cosf(helm_mount[i]);
+            const float mag = std::hypotf(vxi, vyi);
+            const float cur_rel =
+                WrapPi(static_cast<float>(fb_steer[i].abs_angle) - helm_zero[i]);
+
+            if (!is_moving || (mag <= 0.01f))
+            {
+              speed_helm[i] = 0.0f;
+              target_steer_abs[i] = fb_steer[i].abs_angle;
+              if (!is_moving)
+              {
+                steer_flipped_[i] = false;
+              }
+            }
+            else
+            {
+              const float desired_rel = -std::atan2f(vyi, vxi);
+              const float raw_diff = WrapPi(desired_rel - cur_rel);
+              if (!steer_flipped_[i] &&
+                  (std::fabs(raw_diff) > (static_cast<float>(M_PI_2) + param_.steer_flip_hyst_rad)))
+              {
+                steer_flipped_[i] = true;
+              }
+              else if (steer_flipped_[i] &&
+                       (std::fabs(raw_diff) < (static_cast<float>(M_PI_2) - param_.steer_flip_hyst_rad)))
+              {
+                steer_flipped_[i] = false;
+              }
+
+              const float final_rel =
+                  steer_flipped_[i] ? WrapPi(desired_rel + static_cast<float>(M_PI))
+                                    : desired_rel;
+              const float err = WrapPi(final_rel - cur_rel);
+              target_steer_abs[i] = LibXR::CycleValue<float>(final_rel + helm_zero[i]);
+              const float cos_scale = std::max(0.0f, std::cosf(err));
+              speed_helm[i] = (steer_flipped_[i] ? -mag : mag) * cos_scale;
+            }
+          }
+
+          // 2 全向轮解算
+          const float omni_mount[2] = {param_.omni_mount_0, param_.omni_mount_1};
+          float speed_omni[2]{};
+          for (size_t i = 0; i < 2U; ++i)
+          {
+            speed_omni[i] = vw_c * param_.chassis_radius -
+                            vx_c * std::sinf(omni_mount[i]) +
+                            vy_c * std::cosf(omni_mount[i]);
+          }
+
+          // 转子目标角速度 (rad/s): [0]=舵0(0x201), [1]=全向0(0x202), [2]=舵1(0x203), [3]=全向1(0x204)
+          float target_drive_omega[4]{};
+          target_drive_omega[0] =
+              speed_helm[0] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
+          target_drive_omega[1] =
+              speed_omni[0] / param_.omni_wheel_radius * param_.omni_reduction_ratio;
+          target_drive_omega[2] =
+              speed_helm[1] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
+          target_drive_omega[3] =
+              speed_omni[1] / param_.omni_wheel_radius * param_.omni_reduction_ratio;
+
+          float drive_curr_norm[4]{};
+          float drive_lsb[4]{};
+          float drive_rpm[4]{};
+          float drive_err_rpm[4]{};
+          for (size_t i = 0; i < 4U; ++i)
+          {
+            drive_curr_norm[i] = std::clamp(
+                pid_drive_[i].Calculate(target_drive_omega[i], fb_drive[i].omega, ch_dt),
+                -1.0f, 1.0f);
+            drive_lsb[i] = drive_curr_norm[i] * RM_MAX_LSB;
+            drive_rpm[i] = fb_drive[i].velocity;
+            drive_err_rpm[i] =
+                target_drive_omega[i] * 60.0f / static_cast<float>(LibXR::TWO_PI) -
+                fb_drive[i].velocity;
+          }
+
+          float steer_curr_norm[2]{};
+          for (size_t i = 0; i < 2U; ++i)
+          {
+            const float steer_omega_sp =
+                pid_steer_angle_[i].Calculate(target_steer_abs[i], fb_steer[i].abs_angle, ch_dt);
+            steer_curr_norm[i] = std::clamp(
+                pid_steer_omega_[i].Calculate(steer_omega_sp, fb_steer[i].omega, ch_dt),
+                -1.0f, 1.0f);
+          }
+
+          // 先送入 3508 反馈做 RLS 参数更新，再对 4 颗 3508 做功率限幅出口（舵向不计入功率限制）
+          float fb_drive_lsb[4]{};
+          for (size_t i = 0; i < 4U; ++i)
+          {
+            fb_drive_lsb[i] = fb_drive[i].torque * 52437.5f;
+          }
+          power_control_.SetMotorData3508(fb_drive_lsb, drive_rpm);
+          power_control_.CalculatePowerControlParam();
+
+          power_control_.SetMotorData3508(drive_lsb, drive_rpm, drive_err_rpm);
+
+          float max_power = param_.offline_power_limit_w;
+          if (ref_chassis_fresh && (ref_chassis.rs.chassis_power_limit > 0U))
+          {
+            const float base_limit = static_cast<float>(ref_chassis.rs.chassis_power_limit);
+            const float buf_adjust =
+                (static_cast<float>(ref_chassis.power_buffer) -
+                 param_.power_buffer_target_j) *
+                param_.power_buffer_gain;
+            max_power = std::max(10.0f, base_limit + std::max(-base_limit * 0.5f, buf_adjust));
+          }
+          if (power_control_.IsOnline() &&
+              (power_control_.GetCapEnergy() > param_.cap_boost_min_ratio))
+          {
+            max_power += param_.cap_boost_power_w;
+          }
+
+          power_control_.OutputLimit(max_power);
+          const auto pwr_out = power_control_.GetPowerControlData();
+          if (pwr_out.is_power_limited)
+          {
+            for (size_t i = 0; i < 4U; ++i)
+            {
+              const float limited_norm = pwr_out.new_output_current_3508[i] / RM_MAX_LSB;
+              if (std::isfinite(limited_norm))
+              {
+                drive_curr_norm[i] = std::clamp(limited_norm, -1.0f, 1.0f);
+              }
+              else
+              {
+                drive_curr_norm[i] = 0.0f;
+              }
+            }
+          }
+
+          for (size_t i = 0; i < 4U; ++i)
+          {
+            Motor::MotorCmd cmd{};
+            cmd.mode = Motor::ControlMode::MODE_CURRENT;
+            cmd.velocity = drive_curr_norm[i];
+            drives_[i]->Control(cmd);
+          }
+          for (size_t i = 0; i < 2U; ++i)
+          {
+            Motor::MotorCmd cmd{};
+            cmd.mode = Motor::ControlMode::MODE_CURRENT;
+            cmd.velocity = steer_curr_norm[i];
+            steers_[i]->Control(cmd);
+          }
         }
       }
 
       // 3) 5 ms 慢环: 拨弹门控 + 发布下板状态
       if ((slow_div++ % 5U) == 0U)
       {
-        UpdateFeederSlow(sync_fresh, sync_data, ref_launch_fresh, ref_launch, 5U);
+        UpdateFeederSlow(sync_fresh, sync_data, ref_launch_fresh, ref_launch, yaw_healthy, 5U);
 
         status_seq = static_cast<uint16_t>((status_seq == 65535U) ? 1U : (status_seq + 1U));
         HelmInfantry::HelmBaseStatus st{};
@@ -925,7 +1007,7 @@ class HalfHelmBase
         st.base_boot_id = base_boot_id;
         st.status_seq = status_seq;
         st.auth_epoch = auth_epoch_;
-        if (yaw_ok)
+        if (yaw_healthy)
         {
           st.flags |= HelmInfantry::HelmBaseStatus::FLAG_YAW_ONLINE;
         }
@@ -933,7 +1015,7 @@ class HalfHelmBase
         {
           st.flags |= HelmInfantry::HelmBaseStatus::FLAG_FEEDER_ONLINE;
         }
-        if (ref_launch_fresh)
+        if (ref_launch_fresh || ref_game_fresh)
         {
           st.flags |= HelmInfantry::HelmBaseStatus::FLAG_REF_ONLINE;
         }
@@ -952,6 +1034,19 @@ class HalfHelmBase
         st.bullet_count = bullet_count_;
         st.yaw_motor_pos_rad = yaw_pos;
         st.heat_reserve = heat_reserve_;
+        if (ref_game_fresh)
+        {
+          st.robot_id = ref_game.robot_status.robot_id;
+          st.game_progress = ref_game.game_status.game_progress;
+          st.shot_seq = ref_game.shot_seq;
+          st.bullet_speed = std::isfinite(ref_game.launcher_data.bullet_speed)
+                                ? ref_game.launcher_data.bullet_speed
+                                : 0.0f;
+        }
+        else if (ref_launch_fresh)
+        {
+          st.robot_id = ref_launch.rs.robot_id;
+        }
         topic_base_status_.Publish(st, now_us);
       }
 
@@ -974,17 +1069,13 @@ class HalfHelmBase
   LibXR::PID<float> pid_steer_omega_[2];
   LibXR::PID<float> pid_trig_speed_;
   LibXR::PID<float> pid_trig_angle_;
+  GimbalMbc mbc_;
+  bool mbc_yaw_valid_ = false;
 
   LibXR::Topic topic_ctrl_sync_;
   LibXR::Topic topic_base_status_;
   LibXR::Thread thread_;
 
-  // 舵向连续角展开状态
-  bool steer_unwrap_init_[2]{false, false};
-  float last_steer_abs_[2]{0.0f, 0.0f};
-  float steer_total_rad_[2]{0.0f, 0.0f};
-  bool steer_hold_init_[2]{false, false};
-  float steer_target_hold_[2]{0.0f, 0.0f};
   bool steer_flipped_[2]{false, false};
 
   // 拨弹与授权状态
@@ -1000,6 +1091,7 @@ class HalfHelmBase
   float heat_reserve_ = 200.0f;
   bool overheated_ = false;
   bool feeder_online_ = false;
+  bool feeder_braking_ = false;
   uint8_t auth_epoch_ = 1U;
   bool waiting_release_ = true;
 
