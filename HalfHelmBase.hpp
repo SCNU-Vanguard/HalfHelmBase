@@ -390,6 +390,7 @@ class HalfHelmBase
    */
   static bool ValidSync(const HelmInfantry::HelmCtrlSync& s)
   {
+    // 校验协议版本、非零上板会话 ID 及全部控制浮点量有限性，拒绝损坏或未初始化帧
     return (s.proto_ver == HelmInfantry::PROTO_VERSION) && (s.head_boot_id != 0U) &&
            std::isfinite(s.vx_mps) && std::isfinite(s.vy_mps) &&
            std::isfinite(s.vw_rads) && std::isfinite(s.target_yaw_rad) &&
@@ -465,6 +466,7 @@ class HalfHelmBase
                                  const Referee::LauncherPack& ref_launch,
                                  bool& heat_allow)
   {
+    // 先于发射门控执行编码器单圈解缠绕，确保停火后惯性滑行行程也被计入发弹与热量
     const float trig_abs = static_cast<float>(motor_feeder_.GetFeedback().abs_angle);
     if (!trig_unwrap_init_)
     {
@@ -478,7 +480,7 @@ class HalfHelmBase
       last_trig_abs_ = trig_abs;
     }
 
-    // 虚拟热量冷却与连续发弹计热（先计入滑行与反转外的新行程，再对齐裁判上限）
+    // 虚拟热量按裁判冷却速率（掉线时按 10/s 兜底）连续衰减，再计入有效正向发弹热量
     const float cooling = (ref_fresh && ref_launch.rs.shooter_cooling_value > 0U)
                               ? static_cast<float>(ref_launch.rs.shooter_cooling_value)
                               : 10.0f;
@@ -494,6 +496,7 @@ class HalfHelmBase
     }
     else if (trig_total_rad_ > furthest_rad_)
     {
+      // 仅在非退弹阶段（排除 CONFIRM/PROCESS）推进最远角并累加发弹与虚拟热量
       if ((jam_state_ != JamState::CONFIRM) && (jam_state_ != JamState::PROCESS))
       {
         partial_bullet_rad_ += (trig_total_rad_ - furthest_rad_);
@@ -511,6 +514,7 @@ class HalfHelmBase
       furthest_rad_ = trig_total_rad_;
     }
 
+    // 裁判系统发射数据有效时取两者较大值上对齐虚拟热量，并刷新热量上限
     if (ref_fresh && (ref_launch.rs.shooter_heat_limit > 0U))
     {
       const float ref_heat = static_cast<float>(ref_launch.ph.launcher_id1_17_heat);
@@ -521,6 +525,7 @@ class HalfHelmBase
       heat_limit_ = static_cast<float>(ref_launch.rs.shooter_heat_limit);
     }
 
+    // 扣除安全余量 heat_margin 后仍够一发热量才允许击发
     const float reserve = (heat_limit_ - param_.heat_margin) - virtual_heat_;
     heat_reserve_ = reserve;
     heat_allow = (reserve >= param_.heat_per_shot);
@@ -543,6 +548,7 @@ class HalfHelmBase
         std::fabs(fb_trig.omega) * 60.0f / static_cast<float>(LibXR::TWO_PI);
     if (rotor_rpm > param_.stop_release_rotor_rpm)
     {
+      // 停火初期转子仍高于释放阈值时闭环零速主动刹车，抑制多余滑行发弹
       if (!feeder_braking_)
       {
         pid_trig_speed_.Reset();
@@ -558,6 +564,7 @@ class HalfHelmBase
     }
     else
     {
+      // 转速降至阈值以下后复位 PID 并失能释放，避免堵转持流发热
       pid_trig_speed_.Reset();
       pid_trig_angle_.Reset();
       feeder_braking_ = false;
@@ -578,6 +585,7 @@ class HalfHelmBase
    */
   bool StepFeederJamMachine(uint32_t dt_ms, const Motor::Feedback& fb_trig)
   {
+    // 转矩反馈或上一拍下发电流任一达到阈值即判定高负载
     const bool high_load =
         (std::fabs(fb_trig.torque) >= param_.jam_torque_threshold) ||
         (std::fabs(last_trig_curr_norm_) >= param_.jam_curr_norm_threshold);
@@ -586,6 +594,7 @@ class HalfHelmBase
       case JamState::NORMAL:
         if (high_load)
         {
+          // NORMAL -> SUSPECT：锁存起始累计角并开始计时
           jam_timer_ms_ = 0U;
           jam_motion_ref_rad_ = trig_total_rad_;
           jam_state_ = JamState::SUSPECT;
@@ -594,12 +603,14 @@ class HalfHelmBase
       case JamState::SUSPECT:
         if (!high_load)
         {
+          // 负载回落则回到 NORMAL
           jam_state_ = JamState::NORMAL;
           jam_timer_ms_ = 0U;
         }
         else if (std::fabs(trig_total_rad_ - jam_motion_ref_rad_) >=
                  param_.jam_motion_reset_rad)
         {
+          // 高负载下仍有有效转角推进，刷新参考角并清零堵转计时
           jam_motion_ref_rad_ = trig_total_rad_;
           jam_timer_ms_ = 0U;
         }
@@ -608,6 +619,7 @@ class HalfHelmBase
           jam_timer_ms_ += dt_ms;
           if (jam_timer_ms_ >= param_.jam_confirm_ms)
           {
+            // 连续堵转超限：重试次数耗尽则进入 FAULT_LATCHED，否则进入 CONFIRM 准备退弹
             if (jam_retries_ >= param_.max_jam_retries)
             {
               jam_state_ = JamState::FAULT_LATCHED;
@@ -622,6 +634,7 @@ class HalfHelmBase
         }
         break;
       case JamState::CONFIRM:
+        // CONFIRM -> PROCESS：清空退弹计时并复位角度/速度环，准备反转退弹
         jam_timer_ms_ = 0U;
         pid_trig_angle_.Reset();
         pid_trig_speed_.Reset();
@@ -629,6 +642,7 @@ class HalfHelmBase
         break;
       case JamState::PROCESS:
         jam_timer_ms_ += dt_ms;
+        // 到达目标退弹角或退弹超时均切回 NORMAL 继续供弹
         if ((std::fabs(jam_backoff_target_rad_ - trig_total_rad_) <
              param_.jam_arrive_rad) ||
             (jam_timer_ms_ >= param_.jam_process_ms))
@@ -673,6 +687,7 @@ class HalfHelmBase
 
     if (!feeder_ok || !std::isfinite(fb_trig.omega) || !std::isfinite(fb_trig.abs_angle))
     {
+      // 拨弹电机掉线或反馈异常时递增 auth_epoch_ 并要求重新松开扳机后才能再次授权击发
       auth_epoch_ = NextEpoch(auth_epoch_);
       waiting_release_ = true;
       jam_state_ = JamState::NORMAL;
@@ -696,6 +711,7 @@ class HalfHelmBase
 
     if (waiting_release_)
     {
+      // 上电、断链或异常后仅在同步在线且观测到扳机释放 (!FLAG2_RAW_FIRE_REQ) 后才解除重锁
       if (sync_fresh && !raw_fire_req)
       {
         waiting_release_ = false;
@@ -707,7 +723,7 @@ class HalfHelmBase
       }
     }
 
-    // 断链 / 重授权不匹配 / 摩擦轮、Yaw 与机构门控未过 -> 默认拒绝
+    // 发射总门控：链路保鲜、纪元回显匹配、已完成松扳机上升沿重武装、指令/机构/Yaw/热量与非锁存故障全部满足
     const bool gate_open =
         sync_fresh && (sync.auth_ack == auth_epoch_) && !waiting_release_ &&
         cmd_is_fire && yaw_healthy &&
@@ -719,6 +735,7 @@ class HalfHelmBase
 
     if (!gate_open)
     {
+      // 门控关闭时若已松开扳机，复位重试计数与 FAULT_LATCHED 锁存
       if (!raw_fire_req)
       {
         jam_retries_ = 0U;
@@ -751,6 +768,7 @@ class HalfHelmBase
     float out_curr_norm = 0.0f;
     if ((jam_state_ == JamState::CONFIRM) || (jam_state_ == JamState::PROCESS))
     {
+      // 退弹阶段采用位置-速度串级 PID 追踪退弹目标角，并清零射频斜坡
       const float omega_sp =
           pid_trig_angle_.Calculate(jam_backoff_target_rad_, trig_total_rad_, dt);
       out_curr_norm = pid_trig_speed_.Calculate(omega_sp, fb_trig.omega, dt);
@@ -758,6 +776,7 @@ class HalfHelmBase
     }
     else
     {
+      // 正常供弹阶段对请求射频做斜坡限幅并换算为 M2006 转子目标角速度
       const float req_hz = std::clamp(sync.feed_rate_hz, 0.0f, 30.0f);
       const float max_delta = param_.fire_rate_ramp * dt;
       fire_rate_ramp_ += std::clamp(req_hz - fire_rate_ramp_, -max_delta, max_delta);
@@ -806,17 +825,19 @@ class HalfHelmBase
       {
         if (incoming.head_boot_id != state.last_head_boot_id)
         {
+          // head_boot_id 变化表示上板重启：刷新采样序列并递增
+          // auth_epoch_，强制等松扳机重武装
           state.last_head_boot_id = incoming.head_boot_id;
           state.last_sample_seq = incoming.sample_seq;
           state.sync_data = incoming;
           state.has_sync = true;
           state.last_sync_us = now_us;
-          // 上板发生重启时强制撤销旧发射授权
           auth_epoch_ = NextEpoch(auth_epoch_);
           waiting_release_ = true;
         }
         else if (incoming.sample_seq != state.last_sample_seq)
         {
+          // 同一次上板会话内仅按新 sample_seq 更新同步快照与保鲜时间戳
           state.last_sample_seq = incoming.sample_seq;
           state.sync_data = incoming;
           state.has_sync = true;
@@ -872,6 +893,7 @@ class HalfHelmBase
   {
     if (!yaw_active)
     {
+      // 分支 1（RELAX）：上板失能、电机掉线或 IMU/锁槽条件均不满足时释放电机并复位控制器
       motor_yaw_.Relax();
       pid_yaw_angle_.Reset();
       pid_yaw_omega_.Reset();
@@ -884,6 +906,7 @@ class HalfHelmBase
 
     if (!state.yaw_was_active || (yaw_lock_rel != state.yaw_was_lock_rel))
     {
+      // 由失能激活或 IMU/相对锁槽模式互切时清零积分与 ESO 状态，防止跳变冲击
       pid_yaw_angle_.Reset();
       pid_yaw_omega_.Reset();
       mbc_.Reset(state.sync_data.ins_pit_rad, 0.0f, state.sync_data.ins_yaw_gyro_rads);
@@ -893,6 +916,8 @@ class HalfHelmBase
 
     if (yaw_lock_rel)
     {
+      // 分支 2（FLAG2_YAW_LOCK_REL 缩头相对锁槽）：按 DM6006 编码器位置锁至
+      // yaw_shrink_zero
       const float omega_sp =
           pid_yaw_angle_.Calculate(param_.yaw_shrink_zero, yaw_pos, dt);
       const float torque =
@@ -900,6 +925,7 @@ class HalfHelmBase
                      -param_.yaw_torque_max, param_.yaw_torque_max);
       if (mbc_yaw_valid_)
       {
+        // 同步向 MBC 注入本拍限幅力矩，保持观察器状态与电机实际输出一致
         mbc_.Applied(0.0f, torque);
       }
       DriveYawDM(motor_yaw_, fb_yaw, torque, param_.yaw_mit_kp, param_.yaw_mit_kd,
@@ -907,6 +933,8 @@ class HalfHelmBase
     }
     else if (mbc_yaw_valid_)
     {
+      // 分支 3a（正常 IMU 闭环 -
+      // GimbalMbc/ESO）：解码速度/加速度前馈并做刚体模型补偿与扰动观测
       GimbalMbc::Reference ref{};
       ref.yaw_dot = static_cast<float>(state.sync_data.target_yaw_dot_mrad_s) * 0.001f;
       ref.yaw_ddot = static_cast<float>(state.sync_data.target_yaw_ddot_crad_s2) * 0.01f;
@@ -924,6 +952,8 @@ class HalfHelmBase
     }
     else
     {
+      // 分支 3b（正常 IMU 闭环 - 串级 PID 回退）：未启用 MBC 时使用 IMU 角度环 +
+      // 陀螺速度环串级控制
       const float omega_sp = pid_yaw_angle_.Calculate(state.sync_data.target_yaw_rad,
                                                       state.sync_data.ins_yaw_rad, dt);
       const float torque = std::clamp(
@@ -961,6 +991,7 @@ class HalfHelmBase
     {
       if ((sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_FOLLOW_ALLOW) != 0U)
       {
+        // 正常随动：按缩头 (LAY) / 抬头 (STAND) 选择对应 Yaw 零点做死区外 PID 随动
         const float follow_zero = (static_cast<HelmInfantry::NeckCmd>(
                                        sync_data.neck_cmd) == HelmInfantry::NeckCmd::LAY)
                                       ? param_.yaw_shrink_zero
@@ -977,6 +1008,7 @@ class HalfHelmBase
       }
       else if (yaw_lock_rel)
       {
+        // 缩头锁槽且暂未允许随动时，透传上板 vw_rads 直接转向
         pid_follow_.Reset();
         vw_c = sync_data.vw_rads;
       }
@@ -987,18 +1019,21 @@ class HalfHelmBase
     }
     else if (ch_mode == HelmInfantry::ChassisMode::INDEPENDENT)
     {
+      // 独立模式：不运行随动环，直接透传上板角速度指令
       vw_c = sync_data.vw_rads;
     }
     else if (ch_mode == HelmInfantry::ChassisMode::ROTOR)
     {
       if (yaw_lock_rel)
       {
+        // 缩头相对锁槽期间禁止小陀螺自旋，透传上板 vw_rads 转向
         pid_follow_.Reset();
         vw_c = sync_data.vw_rads;
       }
       else if (static_cast<HelmInfantry::NeckCmd>(sync_data.neck_cmd) ==
                HelmInfantry::NeckCmd::LAY)
       {
+        // 缩头姿态下抑制小陀螺自旋；若允许随动则收敛到缩头锁槽零点，否则保持零角速度
         if ((sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_FOLLOW_ALLOW) != 0U)
         {
           const float follow_err = WrapPi(yaw_pos - param_.yaw_shrink_zero);
@@ -1018,6 +1053,7 @@ class HalfHelmBase
       }
       else
       {
+        // 抬头正常小陀螺：按固定参数角速度持续旋转
         pid_follow_.Reset();
         vw_c = param_.rotor_omega_rads;
       }
@@ -1061,6 +1097,7 @@ class HalfHelmBase
   {
     const auto ch_mode =
         static_cast<HelmInfantry::ChassisMode>(state.sync_data.chassis_mode);
+    // 需上板使能、非 RELAX 模式，且 4 路驱动 + 2 路舵向 + Yaw 电机全部在线
     const bool chassis_active = head_enabled &&
                                 (ch_mode != HelmInfantry::ChassisMode::RELAX) &&
                                 drive_all_ok && steer_all_ok && yaw_ok;
@@ -1085,29 +1122,30 @@ class HalfHelmBase
 
     // 云台系 (vx, vy) 投影到底盘系 (R(+rel_yaw))
     const float rel_yaw = WrapPi(yaw_pos - param_.yaw_forward_zero);
-    const float c_y = std::cosf(rel_yaw);
-    const float s_y = std::sinf(rel_yaw);
+    const float c_y = std::cos(rel_yaw);
+    const float s_y = std::sin(rel_yaw);
     const float vx_c = state.sync_data.vx_mps * c_y - state.sync_data.vy_mps * s_y;
     const float vy_c = state.sync_data.vx_mps * s_y + state.sync_data.vy_mps * c_y;
 
-    // 2 舵轮解算（带 90 度反转滞回）
+    // 2 舵轮逆解（含静止保持当前舵角、90 度就近反转滞回与余弦速度投影）
     const float helm_mount[2] = {param_.helm_mount_0, param_.helm_mount_1};
     const float helm_zero[2] = {param_.helm_zero_0, param_.helm_zero_1};
     float speed_helm[2]{};
     LibXR::CycleValue<float> target_steer_abs[2]{};
-    const bool is_moving = (std::hypotf(vx_c, vy_c) > param_.low_speed_deadband) ||
+    const bool is_moving = (std::hypot(vx_c, vy_c) > param_.low_speed_deadband) ||
                            (std::fabs(vw_c) > param_.low_omega_deadband);
 
     for (size_t i = 0; i < 2U; ++i)
     {
-      const float vxi = vx_c - vw_c * param_.chassis_radius * std::sinf(helm_mount[i]);
-      const float vyi = vy_c + vw_c * param_.chassis_radius * std::cosf(helm_mount[i]);
-      const float mag = std::hypotf(vxi, vyi);
+      const float vxi = vx_c - vw_c * param_.chassis_radius * std::sin(helm_mount[i]);
+      const float vyi = vy_c + vw_c * param_.chassis_radius * std::cos(helm_mount[i]);
+      const float mag = std::hypot(vxi, vyi);
       const float cur_rel =
           WrapPi(static_cast<float>(fb_steer[i].abs_angle) - helm_zero[i]);
 
       if (!is_moving || (mag <= 0.01f))
       {
+        // 零运动死区内保持当前舵角并置零轮速，静止时清零反转标志防止回弹抖动
         speed_helm[i] = 0.0f;
         target_steer_abs[i] = fb_steer[i].abs_angle;
         if (!is_moving)
@@ -1117,8 +1155,9 @@ class HalfHelmBase
       }
       else
       {
-        const float desired_rel = -std::atan2f(vyi, vxi);
+        const float desired_rel = -std::atan2(vyi, vxi);
         const float raw_diff = WrapPi(desired_rel - cur_rel);
+        // 超过 90° + 滞回窗口时切换轮速反号并转角取反方向，低于 90° - 滞回窗口恢复正向
         if (!steer_flipped_[i] && (std::fabs(raw_diff) > (static_cast<float>(M_PI_2) +
                                                           param_.steer_flip_hyst_rad)))
         {
@@ -1135,19 +1174,21 @@ class HalfHelmBase
                                     ? WrapPi(desired_rel + static_cast<float>(M_PI))
                                     : desired_rel;
         const float err = WrapPi(final_rel - cur_rel);
+        // 通过 LibXR::CycleValue<float> 归一到 [0, 2π)，配合周期角度 PID 走最短弧跟踪
         target_steer_abs[i] = LibXR::CycleValue<float>(final_rel + helm_zero[i]);
-        const float cos_scale = std::max(0.0f, std::cosf(err));
+        // 舵向尚未对准期间按 cos(err) >= 0 衰减轮速投影，防止横向拖胎
+        const float cos_scale = std::max(0.0f, std::cos(err));
         speed_helm[i] = (steer_flipped_[i] ? -mag : mag) * cos_scale;
       }
     }
 
-    // 2 全向轮解算
+    // 2 全向轮逆解（取轮面切向滚动分量）
     const float omni_mount[2] = {param_.omni_mount_0, param_.omni_mount_1};
     float speed_omni[2]{};
     for (size_t i = 0; i < 2U; ++i)
     {
-      speed_omni[i] = vw_c * param_.chassis_radius - vx_c * std::sinf(omni_mount[i]) +
-                      vy_c * std::cosf(omni_mount[i]);
+      speed_omni[i] = vw_c * param_.chassis_radius - vx_c * std::sin(omni_mount[i]) +
+                      vy_c * std::cos(omni_mount[i]);
     }
 
     // 转子目标角速度 (rad/s): [0]=舵0(0x201), [1]=全向0(0x202), [2]=舵1(0x203),
@@ -1199,6 +1240,7 @@ class HalfHelmBase
     power_control_.CalculatePowerControlParam();
     power_control_.SetMotorData3508(drive_lsb, drive_rpm, drive_err_rpm);
 
+    // 裁判底盘包保鲜时按功率上限与缓冲能量误差调节可用功率，超电在线且余量充足时追加加成
     float max_power = param_.offline_power_limit_w;
     if (ref_chassis_fresh && (state.ref_chassis.rs.chassis_power_limit > 0U))
     {
@@ -1215,6 +1257,7 @@ class HalfHelmBase
       max_power += param_.cap_boost_power_w;
     }
 
+    // 触发限功率时将 PowerControl 返回的 LSB 电流按 RM_MAX_LSB 归一化并限幅至 [-1, 1]
     power_control_.OutputLimit(max_power);
     const auto pwr_out = power_control_.GetPowerControlData();
     if (pwr_out.is_power_limited)
@@ -1349,6 +1392,7 @@ class HalfHelmBase
       const float dt = ComputeDt(now_us, state.last_step_us);
       state.chassis_dt_acc += dt;
 
+      // 判定上下板同步快照与三路裁判数据是否仍在各自超时窗口内
       const bool sync_fresh =
           state.has_sync &&
           ((now_us - state.last_sync_us).ToMillisecond() <= param_.ctrl_sync_timeout_ms);
@@ -1364,6 +1408,8 @@ class HalfHelmBase
 
       if (!sync_fresh)
       {
+        // 超时沿递增 auth_epoch_ 并置位 waiting_release_；下文 head_enabled 置 false
+        // 触发安全释放
         if (state.link_was_fresh)
         {
           auth_epoch_ = NextEpoch(auth_epoch_);
@@ -1412,6 +1458,7 @@ class HalfHelmBase
           ((state.sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_IMU_VALID) != 0U);
       const bool yaw_lock_rel = ((state.sync_data.flags2 &
                                   HelmInfantry::HelmCtrlSync::FLAG2_YAW_LOCK_REL) != 0U);
+      // 缩头相对锁槽模式使用 DM6006 编码器反馈，不依赖上板 IMU 数据有效
       const bool yaw_active = head_enabled && yaw_ok && (yaw_lock_rel || imu_valid);
 
       StepYawControl(dt, sync_fresh, yaw_active, yaw_lock_rel, fb_yaw, yaw_pos, state);
