@@ -68,7 +68,8 @@ struct HalfHelmBaseParam
   float steer_flip_hyst_rad =
       0.08f;  ///< 90 度就近反转滞回窗口 (rad) 90-deg flip hysteresis window
   float low_speed_deadband = 0.03f;  ///< 静止判定平动死区 (m/s) Low speed deadband
-  float low_omega_deadband = 0.05f;  ///< 静止判定角速度死区 (rad/s) Low omega deadband
+  float low_omega_deadband = 0.05f;  ///< 旋转判定中心角速度 (rad/s)
+  float low_omega_hyst = 0.005f;     ///< 旋转启停滞回半宽 (rad/s)
   float follow_deadband = 0.03f;     ///< 跟随角度死区 (rad) Follow error deadband
   float follow_sign = 1.0f;          ///< 底盘随动方向符号 Follow sign
   float rotor_omega_rads = 5.0f;     ///< 小陀螺自旋角速度 (rad/s) Gyro spin angular rate
@@ -436,6 +437,7 @@ class HalfHelmBase
    */
   void ResetChassisPids()
   {
+    rotating_ = false;
     pid_follow_.Reset();
     for (size_t i = 0; i < 4U; ++i)
     {
@@ -891,6 +893,12 @@ class HalfHelmBase
   void StepYawControl(float dt, bool sync_fresh, bool yaw_active, bool yaw_lock_rel,
                       const Motor::Feedback& fb_yaw, float yaw_pos, LoopState& state)
   {
+#ifdef ENABLE_CHASSIS_DEBUG
+    if (!yaw_active || yaw_lock_rel || !mbc_yaw_valid_)
+    {
+      ChassisDebug::InvalidateYawEso();
+    }
+#endif
     if (!yaw_active)
     {
       // 分支 1（RELAX）：上板失能、电机掉线或 IMU/锁槽条件均不满足时释放电机并复位控制器
@@ -997,9 +1005,14 @@ class HalfHelmBase
                                       ? param_.yaw_shrink_zero
                                       : param_.yaw_follow_zero;
         const float follow_err = WrapPi(yaw_pos - follow_zero);
-        if (std::fabs(follow_err) > param_.follow_deadband)
+        const float abs_err = std::fabs(follow_err);
+        if (abs_err > param_.follow_deadband)
         {
-          vw_c = param_.follow_sign * pid_follow_.Calculate(0.0f, follow_err, ch_dt);
+          // Subtract the deadband magnitude before applying proportional control.
+          // This makes the command continuous when the error exits the deadband.
+          const float effective_err =
+              std::copysign(abs_err - param_.follow_deadband, follow_err);
+          vw_c = param_.follow_sign * pid_follow_.Calculate(0.0f, effective_err, ch_dt);
         }
         else
         {
@@ -1037,9 +1050,13 @@ class HalfHelmBase
         if ((sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_FOLLOW_ALLOW) != 0U)
         {
           const float follow_err = WrapPi(yaw_pos - param_.yaw_shrink_zero);
-          if (std::fabs(follow_err) > param_.follow_deadband)
+          const float abs_err = std::fabs(follow_err);
+          if (abs_err > param_.follow_deadband)
           {
-            vw_c = param_.follow_sign * pid_follow_.Calculate(0.0f, follow_err, ch_dt);
+            // Keep the follow command continuous at the deadband boundary.
+            const float effective_err =
+                std::copysign(abs_err - param_.follow_deadband, follow_err);
+            vw_c = param_.follow_sign * pid_follow_.Calculate(0.0f, effective_err, ch_dt);
           }
           else
           {
@@ -1104,6 +1121,10 @@ class HalfHelmBase
 
     if (!chassis_active)
     {
+#ifdef ENABLE_CHASSIS_DEBUG
+      const float zero_targets[4]{};
+      ChassisDebug::CaptureDrive(false, false, 0.0f, zero_targets);
+#endif
       ResetChassisPids();
       for (size_t i = 0; i < 4U; ++i)
       {
@@ -1132,8 +1153,13 @@ class HalfHelmBase
     const float helm_zero[2] = {param_.helm_zero_0, param_.helm_zero_1};
     float speed_helm[2]{};
     LibXR::CycleValue<float> target_steer_abs[2]{};
-    const bool is_moving = (std::hypot(vx_c, vy_c) > param_.low_speed_deadband) ||
-                           (std::fabs(vw_c) > param_.low_omega_deadband);
+    // 仅旋转指令参与滞回，平移不会锁存旋转状态。
+    const float omega = std::fabs(vw_c);
+    const float center = param_.low_omega_deadband;
+    const float half_width = std::clamp(param_.low_omega_hyst, 0.0f, center);
+    rotating_ = rotating_ ? (omega > 0.0f && omega >= center - half_width)
+                          : (omega > center + half_width);
+    const bool is_moving = (std::hypot(vx_c, vy_c) > param_.low_speed_deadband) || rotating_;
 
     for (size_t i = 0; i < 2U; ++i)
     {
@@ -1145,13 +1171,9 @@ class HalfHelmBase
 
       if (!is_moving || (mag <= 0.01f))
       {
-        // 零运动死区内保持当前舵角并置零轮速，静止时清零反转标志防止回弹抖动
+        // 静止时保持当前舵角和反转滞回状态，避免重新起步时重复换向。
         speed_helm[i] = 0.0f;
         target_steer_abs[i] = fb_steer[i].abs_angle;
-        if (!is_moving)
-        {
-          steer_flipped_[i] = false;
-        }
       }
       else
       {
@@ -1185,10 +1207,14 @@ class HalfHelmBase
     // 2 全向轮逆解（取轮面切向滚动分量）
     const float omni_mount[2] = {param_.omni_mount_0, param_.omni_mount_1};
     float speed_omni[2]{};
-    for (size_t i = 0; i < 2U; ++i)
+    // 与舵轮共用静止判定，死区内两路全向轮目标速度也保持为零。
+    if (is_moving)
     {
-      speed_omni[i] = vw_c * param_.chassis_radius - vx_c * std::sin(omni_mount[i]) +
-                      vy_c * std::cos(omni_mount[i]);
+      for (size_t i = 0; i < 2U; ++i)
+      {
+        speed_omni[i] = vw_c * param_.chassis_radius - vx_c * std::sin(omni_mount[i]) +
+                        vy_c * std::cos(omni_mount[i]);
+      }
     }
 
     // 转子目标角速度 (rad/s): [0]=舵0(0x201), [1]=全向0(0x202), [2]=舵1(0x203),
@@ -1202,6 +1228,10 @@ class HalfHelmBase
         speed_helm[1] / param_.helm_wheel_radius * param_.helm_reduction_ratio;
     target_drive_omega[3] =
         speed_omni[1] / param_.omni_wheel_radius * param_.omni_reduction_ratio;
+
+#ifdef ENABLE_CHASSIS_DEBUG
+    ChassisDebug::CaptureDrive(true, is_moving, vw_c, target_drive_omega);
+#endif
 
     float drive_curr_norm[4]{};
     float drive_lsb[4]{};
@@ -1461,6 +1491,12 @@ class HalfHelmBase
       // 缩头相对锁槽模式使用 DM6006 编码器反馈，不依赖上板 IMU 数据有效
       const bool yaw_active = head_enabled && yaw_ok && (yaw_lock_rel || imu_valid);
 
+#ifdef ENABLE_CHASSIS_DEBUG
+      const float target = sync_fresh ? state.sync_data.target_yaw_rad : 0.0f;
+      const float imu = imu_valid ? state.sync_data.ins_yaw_rad : 0.0f;
+      ChassisDebug::CaptureYawAngles(target, imu, imu_valid ? WrapPi(target - imu) : 0.0f,
+                                     yaw_ok ? yaw_pos : 0.0f);
+#endif
       StepYawControl(dt, sync_fresh, yaw_active, yaw_lock_rel, fb_yaw, yaw_pos, state);
 
       if ((state.chassis_div++ & 1U) == 0U)
@@ -1498,6 +1534,7 @@ class HalfHelmBase
       power_control_;  ///< 功率控制与超电管理模块引用 PowerControl module reference
   Param param_;        ///< 下板参数配置副本 Copy of lower-board configuration parameters
 
+ public:
   LibXR::PID<float> pid_yaw_angle_;  ///< Yaw 角度环 PID Yaw angle PID controller
   LibXR::PID<float> pid_yaw_omega_;  ///< Yaw 角速度环 PID Yaw rate PID controller
   LibXR::PID<float> pid_follow_;     ///< 底盘随动环 PID Chassis follow PID controller
@@ -1509,6 +1546,8 @@ class HalfHelmBase
       pid_steer_omega_[2];  ///< 2 路舵向速度 PID 数组 Array of 2x steer rate PIDs
   LibXR::PID<float> pid_trig_speed_;  ///< 拨弹速度 PID Feeder speed PID controller
   LibXR::PID<float> pid_trig_angle_;  ///< 退弹角度 PID Feeder jam-backoff PID controller
+
+ private:
   GimbalMbc mbc_;  ///< Yaw 轴动量观察器补偿器 Momentum-based disturbance compensator
   bool mbc_yaw_valid_ =
       false;  ///< Yaw 轴 MBC 参数有效性标志 Whether Yaw MBC parameters are valid
@@ -1518,6 +1557,7 @@ class HalfHelmBase
   LibXR::Topic topic_base_status_;  ///< 下板状态发布 Topic Base status publish Topic
   LibXR::Thread thread_;  ///< 下板 1 kHz 主控制线程 Main 1 kHz lower-board control thread
 
+  bool rotating_ = false;  ///< 旋转启停滞回状态
   bool steer_flipped_[2]{
       false,
       false};  ///< 2 路舵轮 90 度反转滞回状态标志 90-deg flip states for 2x steer wheels
