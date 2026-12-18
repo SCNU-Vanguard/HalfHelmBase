@@ -14,7 +14,9 @@ depends:
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "GimbalMbc.hpp"
 #include "HelmProtocol.hpp"
@@ -779,7 +781,13 @@ class HalfHelmBase
     else
     {
       // 正常供弹阶段对请求射频做斜坡限幅并换算为 M2006 转子目标角速度
-      const float req_hz = std::clamp(sync.feed_rate_hz, 0.0f, 30.0f);
+      // Packed wire data may be unaligned; never bind it to clamp's const float&.
+      float feed_rate_hz;
+      std::memcpy(&feed_rate_hz,
+                  reinterpret_cast<const unsigned char*>(&sync) +
+                      offsetof(HelmInfantry::HelmCtrlSync, feed_rate_hz),
+                  sizeof(feed_rate_hz));
+      const float req_hz = std::clamp(feed_rate_hz, 0.0f, 30.0f);
       const float max_delta = param_.fire_rate_ramp * dt;
       fire_rate_ramp_ += std::clamp(req_hz - fire_rate_ramp_, -max_delta, max_delta);
       const float target_rotor_omega =
