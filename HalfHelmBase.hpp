@@ -122,6 +122,7 @@ struct HalfHelmBaseParam
       3U;  ///< 最大连续退弹重试次数 Max jam retries before fault latch
   float heat_per_shot = 10.0f;  ///< 单发估算热量增量 Virtual heat per shot
   float heat_margin = 20.0f;    ///< 枪口热量保护余量 Heat safety margin
+  bool disable_heat_limit = false;  ///< 调试开关：跳过热量门控（测试用，正式配置保持 false）
   bool allow_ref_offline_bench_test =
       false;  ///< 台架无裁判测试允许击发 Bench-test referee-offline bypass flag
 
@@ -532,7 +533,8 @@ class HalfHelmBase
     // 扣除安全余量 heat_margin 后仍够一发热量才允许击发
     const float reserve = (heat_limit_ - param_.heat_margin) - virtual_heat_;
     heat_reserve_ = reserve;
-    heat_allow = (reserve >= param_.heat_per_shot);
+    // 调试用旁路：仍计算并记录热量，但临时跳过热量击发门控
+    heat_allow = param_.disable_heat_limit || (reserve >= param_.heat_per_shot);
     overheated_ = !heat_allow;
   }
 
