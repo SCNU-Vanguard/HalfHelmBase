@@ -908,6 +908,16 @@ class HalfHelmBase
     {
       ChassisDebug::InvalidateYawEso();
     }
+    const float dbg_ref_yaw_dot =
+        sync_fresh ? static_cast<float>(state.sync_data.target_yaw_dot_mrad_s) * 0.001f
+                   : 0.0f;
+    const float dbg_ref_yaw_ddot =
+        sync_fresh ? static_cast<float>(state.sync_data.target_yaw_ddot_crad_s2) * 0.01f
+                   : 0.0f;
+    ChassisDebug::CaptureYawFlags(
+        yaw_active, yaw_lock_rel, mbc_yaw_valid_, sync_fresh,
+        sync_fresh ? state.sync_data.ins_yaw_gyro_rads : 0.0f, dbg_ref_yaw_dot,
+        dbg_ref_yaw_ddot);
 #endif
     if (!yaw_active)
     {
@@ -917,6 +927,9 @@ class HalfHelmBase
       pid_yaw_omega_.Reset();
       mbc_.Reset(sync_fresh ? state.sync_data.ins_pit_rad : 0.0f, 0.0f,
                  sync_fresh ? state.sync_data.ins_yaw_gyro_rads : 0.0f);
+#ifdef ENABLE_CHASSIS_DEBUG
+      ChassisDebug::CaptureYawDrive(fb_yaw.omega, 0.0f, 0.0f, 0.0f, 0U);
+#endif
       state.yaw_was_active = false;
       state.yaw_was_lock_rel = false;
       return;
@@ -941,6 +954,9 @@ class HalfHelmBase
       const float torque =
           std::clamp(pid_yaw_omega_.Calculate(omega_sp, fb_yaw.omega, dt),
                      -param_.yaw_torque_max, param_.yaw_torque_max);
+#ifdef ENABLE_CHASSIS_DEBUG
+      ChassisDebug::CaptureYawDrive(fb_yaw.omega, torque, 0.0f, 0.0f, 1U);
+#endif
       if (mbc_yaw_valid_)
       {
         // 同步向 MBC 注入本拍限幅力矩，保持观察器状态与电机实际输出一致
@@ -965,6 +981,10 @@ class HalfHelmBase
                 out_pit_unused, out_yaw);
       const float torque =
           std::clamp(out_yaw, -param_.yaw_torque_max, param_.yaw_torque_max);
+#ifdef ENABLE_CHASSIS_DEBUG
+      const auto& terms = mbc_.GetTerms();
+      ChassisDebug::CaptureYawDrive(fb_yaw.omega, torque, terms.ff_yaw, terms.fb_yaw, 2U);
+#endif
       DriveYawDM(motor_yaw_, fb_yaw, torque, param_.yaw_mit_kp, param_.yaw_mit_kd,
                  pid_yaw_angle_, pid_yaw_omega_);
     }
@@ -977,6 +997,9 @@ class HalfHelmBase
       const float torque = std::clamp(
           pid_yaw_omega_.Calculate(omega_sp, state.sync_data.ins_yaw_gyro_rads, dt),
           -param_.yaw_torque_max, param_.yaw_torque_max);
+#ifdef ENABLE_CHASSIS_DEBUG
+      ChassisDebug::CaptureYawDrive(fb_yaw.omega, torque, 0.0f, 0.0f, 3U);
+#endif
       DriveYawDM(motor_yaw_, fb_yaw, torque, param_.yaw_mit_kp, param_.yaw_mit_kd,
                  pid_yaw_angle_, pid_yaw_omega_);
     }
@@ -1134,6 +1157,7 @@ class HalfHelmBase
 #ifdef ENABLE_CHASSIS_DEBUG
       const float zero_targets[4]{};
       ChassisDebug::CaptureDrive(false, false, 0.0f, zero_targets);
+      ChassisDebug::CaptureChassisMode(static_cast<uint32_t>(ch_mode), false, 0.0f);
 #endif
       ResetChassisPids();
       for (size_t i = 0; i < 4U; ++i)
@@ -1150,6 +1174,23 @@ class HalfHelmBase
     // 先算底盘模式角速度（修掉旧工程慢一拍 bug），再投影速度与求逆解
     const float vw_c =
         ComputeChassisFollowOmega(ch_dt, ch_mode, yaw_lock_rel, yaw_pos, state.sync_data);
+
+#ifdef ENABLE_CHASSIS_DEBUG
+    bool follow_allow = false;
+    float follow_error = 0.0f;
+    if (ch_mode == HelmInfantry::ChassisMode::FOLLOW)
+    {
+      follow_allow =
+          (state.sync_data.flags & HelmInfantry::HelmCtrlSync::FLAG_FOLLOW_ALLOW) != 0U;
+      const auto neck_cmd = static_cast<HelmInfantry::NeckCmd>(state.sync_data.neck_cmd);
+      const float follow_zero = neck_cmd == HelmInfantry::NeckCmd::LAY
+                                    ? param_.yaw_shrink_zero
+                                    : param_.yaw_follow_zero;
+      follow_error = WrapPi(yaw_pos - follow_zero);
+    }
+    ChassisDebug::CaptureChassisMode(static_cast<uint32_t>(ch_mode), follow_allow,
+                                     follow_error);
+#endif
 
     // 云台系 (vx, vy) 投影到底盘系 (R(+rel_yaw))
     const float rel_yaw = WrapPi(yaw_pos - param_.yaw_forward_zero);
