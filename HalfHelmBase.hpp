@@ -1505,10 +1505,12 @@ class HalfHelmBase
 
       // 更新电机反馈
       bool drive_all_ok = true;
+      bool drive_ok[4]{};
       Motor::Feedback fb_drive[4]{};
       for (size_t i = 0; i < 4U; ++i)
       {
-        if (drives_[i]->Update() != LibXR::ErrorCode::OK)
+        drive_ok[i] = (drives_[i]->Update() == LibXR::ErrorCode::OK);
+        if (!drive_ok[i])
         {
           drive_all_ok = false;
         }
@@ -1516,10 +1518,12 @@ class HalfHelmBase
       }
 
       bool steer_all_ok = true;
+      bool steer_ok[2]{};
       Motor::Feedback fb_steer[2]{};
       for (size_t i = 0; i < 2U; ++i)
       {
-        if (steers_[i]->Update() != LibXR::ErrorCode::OK)
+        steer_ok[i] = (steers_[i]->Update() == LibXR::ErrorCode::OK);
+        if (!steer_ok[i])
         {
           steer_all_ok = false;
         }
@@ -1547,6 +1551,8 @@ class HalfHelmBase
       const float imu = imu_valid ? state.sync_data.ins_yaw_rad : 0.0f;
       ChassisDebug::CaptureYawAngles(target, imu, imu_valid ? WrapPi(target - imu) : 0.0f,
                                      yaw_ok ? yaw_pos : 0.0f);
+      ChassisDebug::CaptureMotorOnline(drive_ok, steer_ok, yaw_ok, yaw_healthy,
+                                       feeder_online_);
 #endif
       StepYawControl(dt, sync_fresh, yaw_active, yaw_lock_rel, fb_yaw, yaw_pos, state);
 
