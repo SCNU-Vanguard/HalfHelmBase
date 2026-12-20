@@ -774,8 +774,9 @@ class HalfHelmBase
         single_step_active_ = true;
         single_step_target_rad_ = trig_total_rad_ + step_rad;
         single_step_elapsed_ms_ = 0U;
-        step_holdoff_ms_ =
-            static_cast<uint32_t>(std::clamp(1000.0f / std::max(req_hz, 1.0f), 160.0f, 250.0f));
+        // 单发步进完成后固定冷却 300ms，期间保持 FIRE 也不会立即转入连发
+        // Fixed 300ms holdoff after a single-step shot before continuous feeding can start
+        step_holdoff_ms_ = 300U;
       }
       prev_gate_open_ = gate_open;
     }
@@ -1610,6 +1611,13 @@ class HalfHelmBase
                                      yaw_ok ? yaw_pos : 0.0f);
       ChassisDebug::CaptureMotorOnline(drive_ok, steer_ok, yaw_ok, yaw_healthy,
                                        feeder_online_);
+      const auto& fb_feeder = motor_feeder_.GetFeedback();
+      ChassisDebug::CaptureFeeder(
+          pid_trig_speed_.LastFeedback() + pid_trig_speed_.LastError(), fb_feeder.omega,
+          last_trig_curr_norm_, fb_feeder.torque, fb_feeder.temp, trig_total_rad_,
+          virtual_heat_, heat_limit_, heat_reserve_, fire_rate_ramp_, bullet_count_,
+          static_cast<uint32_t>(jam_state_), jam_retries_, overheated_, feeder_braking_,
+          single_step_active_, waiting_release_, fb_feeder.state, fb_feeder.error_id);
 #endif
       StepYawControl(dt, sync_fresh, yaw_active, yaw_lock_rel, fb_yaw, yaw_pos, state);
 
