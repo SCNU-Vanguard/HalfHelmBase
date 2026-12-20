@@ -700,6 +700,10 @@ class HalfHelmBase
       jam_timer_ms_ = 0U;
       jam_retries_ = 0U;
       fire_rate_ramp_ = 0.0f;
+      prev_gate_open_ = false;
+      single_step_active_ = false;
+      single_step_elapsed_ms_ = 0U;
+      step_holdoff_ms_ = 0U;
       pid_trig_speed_.Reset();
       pid_trig_angle_.Reset();
       feeder_braking_ = false;
@@ -730,16 +734,57 @@ class HalfHelmBase
     }
 
     // 发射总门控：链路保鲜、纪元回显匹配、已完成松扳机上升沿重武装、指令/机构/Yaw/热量与非锁存故障全部满足
-    const bool gate_open =
+    const bool safe_to_step =
         sync_fresh && (sync.auth_ack == auth_epoch_) && !waiting_release_ &&
-        cmd_is_fire && yaw_healthy &&
+        yaw_healthy &&
         ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_ENABLED) != 0U) &&
         ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_FRIC_READY) != 0U) &&
         ((sync.flags & HelmInfantry::HelmCtrlSync::FLAG_NECK_FIRE_SAFE) != 0U) &&
         (ref_fresh || param_.allow_ref_offline_bench_test) && heat_allow &&
         (jam_state_ != JamState::FAULT_LATCHED);
+    const bool gate_open = safe_to_step && cmd_is_fire;
 
-    if (!gate_open)
+    float req_hz = 0.0f;
+    if (!safe_to_step)
+    {
+      prev_gate_open_ = false;
+      single_step_active_ = false;
+      single_step_elapsed_ms_ = 0U;
+      step_holdoff_ms_ = 0U;
+    }
+    else
+    {
+      step_holdoff_ms_ = (step_holdoff_ms_ > dt_ms) ? (step_holdoff_ms_ - dt_ms) : 0U;
+      // Packed wire data may be unaligned; never bind it to clamp's const float&.
+      float feed_rate_hz;
+      std::memcpy(&feed_rate_hz,
+                  reinterpret_cast<const unsigned char*>(&sync) +
+                      offsetof(HelmInfantry::HelmCtrlSync, feed_rate_hz),
+                  sizeof(feed_rate_hz));
+      req_hz = std::clamp(feed_rate_hz, 0.0f, 30.0f);
+      const float step_rad =
+          (param_.bullets_per_rev > 0U)
+              ? ((static_cast<float>(LibXR::TWO_PI) /
+                  static_cast<float>(param_.bullets_per_rev)) *
+                 param_.trig_reduction_ratio)
+              : 0.0f;
+      if (gate_open && !prev_gate_open_ && !single_step_active_ &&
+          (step_holdoff_ms_ == 0U) && (step_rad > 0.0f) && (req_hz > 0.0f))
+      {
+        single_step_active_ = true;
+        single_step_target_rad_ = trig_total_rad_ + step_rad;
+        single_step_elapsed_ms_ = 0U;
+        step_holdoff_ms_ =
+            static_cast<uint32_t>(std::clamp(1000.0f / std::max(req_hz, 1.0f), 160.0f, 250.0f));
+      }
+      prev_gate_open_ = gate_open;
+    }
+
+    const bool step_running = safe_to_step && single_step_active_;
+    const bool cont_running =
+        gate_open && !single_step_active_ && (step_holdoff_ms_ == 0U);
+
+    if (!step_running && !cont_running)
     {
       // 门控关闭时若已松开扳机，复位重试计数与 FAULT_LATCHED 锁存
       if (!raw_fire_req)
@@ -768,6 +813,7 @@ class HalfHelmBase
 
     if (!StepFeederJamMachine(dt_ms, fb_trig))
     {
+      single_step_active_ = false;
       return;
     }
 
@@ -775,21 +821,32 @@ class HalfHelmBase
     if ((jam_state_ == JamState::CONFIRM) || (jam_state_ == JamState::PROCESS))
     {
       // 退弹阶段采用位置-速度串级 PID 追踪退弹目标角，并清零射频斜坡
+      single_step_active_ = false;
       const float omega_sp =
           pid_trig_angle_.Calculate(jam_backoff_target_rad_, trig_total_rad_, dt);
       out_curr_norm = pid_trig_speed_.Calculate(omega_sp, fb_trig.omega, dt);
       fire_rate_ramp_ = 0.0f;
     }
+    else if (step_running)
+    {
+      // 脉冲锁存定角单发步进：窄窗口上升沿触发后完整走完 1 格再刹停，避免被短 fire=OFF 截断
+      single_step_elapsed_ms_ += dt_ms;
+      const float rem = single_step_target_rad_ - trig_total_rad_;
+      if ((rem <= 2.5f) || (single_step_elapsed_ms_ >= 220U))
+      {
+        single_step_active_ = false;
+        fire_rate_ramp_ = 0.0f;
+        BrakeOrRelaxFeeder(dt, fb_trig);
+        return;
+      }
+      // 上限 450 rad/s 安全低于 200 Hz 解缠绕奈奎斯特极限 (pi / 5ms = 628.3 rad/s)
+      const float omega_sp = std::clamp(45.0f * rem, 100.0f, 450.0f);
+      fire_rate_ramp_ = 0.0f;
+      out_curr_norm = pid_trig_speed_.Calculate(omega_sp, fb_trig.omega, dt);
+    }
     else
     {
-      // 正常供弹阶段对请求射频做斜坡限幅并换算为 M2006 转子目标角速度
-      // Packed wire data may be unaligned; never bind it to clamp's const float&.
-      float feed_rate_hz;
-      std::memcpy(&feed_rate_hz,
-                  reinterpret_cast<const unsigned char*>(&sync) +
-                      offsetof(HelmInfantry::HelmCtrlSync, feed_rate_hz),
-                  sizeof(feed_rate_hz));
-      const float req_hz = std::clamp(feed_rate_hz, 0.0f, 30.0f);
+      // 正常连续供弹阶段对请求射频做斜坡限幅并换算为 M2006 转子目标角速度
       const float max_delta = param_.fire_rate_ramp * dt;
       fire_rate_ramp_ += std::clamp(req_hz - fire_rate_ramp_, -max_delta, max_delta);
       const float target_rotor_omega =
@@ -1650,6 +1707,11 @@ class HalfHelmBase
   float jam_backoff_target_rad_ =
       0.0f;  ///< 退弹反转目标累计角 (rad) Target unwrapped angle for jam backoff (rad)
   float fire_rate_ramp_ = 0.0f;  ///< 斜坡限速后的射频 (Hz) Ramped firing frequency (Hz)
+  bool prev_gate_open_ = false;  ///< 上一慢环周期的开火门控状态 Previous gate_open flag
+  bool single_step_active_ = false;  ///< 定角单发步进激活标志 Single-step active flag
+  float single_step_target_rad_ = 0.0f;  ///< 单发步进目标累计角 (rad) Single-step target angle
+  uint32_t single_step_elapsed_ms_ = 0U;  ///< 单发步进已耗时 (ms) Single-step elapsed time
+  uint32_t step_holdoff_ms_ = 0U;  ///< 单发防双发冷却倒计时 (ms) Single-step holdoff timer
   float last_trig_curr_norm_ = 0.0f;  ///< 上次下发的拨弹归一化电流 [-1, 1] Last commanded
                                       ///< normalized feeder current
 };
