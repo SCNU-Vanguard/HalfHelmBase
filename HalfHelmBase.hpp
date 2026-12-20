@@ -774,9 +774,9 @@ class HalfHelmBase
         single_step_active_ = true;
         single_step_target_rad_ = trig_total_rad_ + step_rad;
         single_step_elapsed_ms_ = 0U;
-        // 单发步进完成后固定冷却 300ms，期间保持 FIRE 也不会立即转入连发
-        // Fixed 300ms holdoff after a single-step shot before continuous feeding can start
-        step_holdoff_ms_ = 300U;
+        // 单发步进完成后固定冷却 500ms，期间保持 FIRE 也不会立即转入连发
+        // Fixed 500ms holdoff after a single-step shot before continuous feeding can start
+        step_holdoff_ms_ = 500U;
       }
       prev_gate_open_ = gate_open;
     }
