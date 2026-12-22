@@ -774,9 +774,6 @@ class HalfHelmBase
         single_step_active_ = true;
         single_step_target_rad_ = trig_total_rad_ + step_rad;
         single_step_elapsed_ms_ = 0U;
-        // 单发步进完成后固定冷却 160ms，期间保持 FIRE 也不会立即转入连发
-        // Fixed 160ms holdoff after a single-step shot before continuous feeding can start
-        step_holdoff_ms_ = 160U;
       }
       prev_gate_open_ = gate_open;
     }
@@ -836,6 +833,9 @@ class HalfHelmBase
       if ((rem <= 2.5f) || (single_step_elapsed_ms_ >= 220U))
       {
         single_step_active_ = false;
+        // 单发步进完成后等待 350ms 才允许同一触发转入连发；连发速度参数不变
+        // Wait 350ms after the single-step completes before the same trigger can enter continuous feeding.
+        step_holdoff_ms_ = 350U;
         fire_rate_ramp_ = 0.0f;
         BrakeOrRelaxFeeder(dt, fb_trig);
         return;
